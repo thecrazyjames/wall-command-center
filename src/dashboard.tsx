@@ -1,55 +1,81 @@
-import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, PointerEvent } from 'react'
-import { choreDone, colorOf, dateKey, eventColorOf, shift, timeLabel, weekStart } from './family'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { LoadingStatus, Spinner } from './loading-status'
+import { AppearanceIcon } from './appearance-picker'
+import { choreDone, dateKey, eventColorOf, shift, timeLabel, weekStart } from './family'
 import type { Chore } from './family'
 import { MealSummary } from './meals'
 import type { MealPlan } from './meals'
 import { PhotoMontage } from './photos'
+import { NotesList } from './family-notes'
+import type { useNotes } from './grocery-data'
 import type { PhotoLibrary } from './photo-data'
 import type { Entry } from './family'
 import { Checklist } from './todos'
-import type { TodoList } from './todos'
+import { TodayTasks } from './todo-planning'
+import { taskSummary } from './todo-details'
+import type { TodoActions } from './todo-actions'
+import type { TodoList } from './household-types'
 import { WidgetGrid } from './widgets'
 import type { WidgetDefinition } from './widgets'
+import type { useFullscreen } from './fullscreen'
+import type { ThemeId } from './settings'
 
-export const sections = ['Home', 'Calendar', 'Chores', 'Meals', 'Weather', 'Photos', 'To-dos', 'Finances', 'Settings'] as const
+export const sections = ['Home', 'Kids', 'Calendar', 'Chores', 'Meals', 'Weather', 'Photos', 'To-dos', 'Groceries', 'Finances', 'Settings'] as const
 export type Section = typeof sections[number]
 
-const glyphs = { Home: '⌂', Calendar: '▦', Chores: '✓', Meals: '♨', Weather: '☀', Photos: '▧', 'To-dos': '☑', Finances: '◈', Settings: '⚙' }
+const glyphs = { Home: '⌂', Kids: '★', Calendar: '▦', Chores: '✓', Meals: '♨', Weather: '☀', Photos: '▧', 'To-dos': '☑', Groceries: '🛒︎', Finances: '◈', Settings: '⚙' }
 
-export function Sidebar({ section, navigate }: { section: Section; navigate: (section: Section) => void }) {
-  const tap = useRef<{ pointer: number; item: Section; x: number; y: number } | null>(null)
+function SidebarBrand({ name, monogram, theme }: { name: string; monogram?: string; theme: ThemeId }) {
+  const label = useRef<HTMLElement>(null)
 
-  function trackTap(event: PointerEvent<HTMLElement>) {
-    const start = tap.current
-    if (start?.pointer === event.pointerId && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 12) {
-      tap.current = null
+  useLayoutEffect(() => {
+    const element = label.current
+    if (!element) return
+
+    function fit() {
+      if (!element) return
+      element.style.removeProperty('--board-name-scale')
+      const width = element.clientWidth
+      const textWidth = element.scrollWidth
+      if (width && textWidth > width) {
+        element.style.setProperty('--board-name-scale', String(Math.max(0.75, (width - 1) / textWidth)))
+      }
     }
-  }
 
-  function endTap(event: PointerEvent<HTMLButtonElement>, item: Section) {
-    trackTap(event)
-    const start = tap.current
-    if (start?.pointer !== event.pointerId) return
-    tap.current = null
-    const hit = document.elementFromPoint(event.clientX, event.clientY)
-    if (start.item === item && hit && event.currentTarget.contains(hit)) navigate(item)
-  }
+    fit()
+    const resize = new ResizeObserver(fit)
+    resize.observe(element)
+    document.fonts.addEventListener('loadingdone', fit)
+    return () => {
+      resize.disconnect()
+      document.fonts.removeEventListener('loadingdone', fit)
+    }
+  }, [name, theme])
 
+  return <div className="app-brand">
+    <span aria-hidden="true">{monogram ?? '✦'}</span>
+    <strong ref={label} title={name}>{name}</strong>
+  </div>
+}
+
+export function Sidebar({ section, navigate, fullscreen, boardName, monogram, theme }: {
+  section: Section; navigate: (section: Section) => void; fullscreen: ReturnType<typeof useFullscreen>
+  boardName: string; monogram?: string; theme: ThemeId
+}) {
   return <aside className="app-sidebar">
-    <div className="app-brand"><span aria-hidden="true">✦</span><strong>Family<br />Board</strong></div>
-    <nav aria-label="Apps" onPointerMove={trackTap} onPointerCancel={event => {
-      if (tap.current?.pointer === event.pointerId) tap.current = null
-    }}>{sections.map(item => (
-      <button type="button" key={item} aria-current={item === section ? 'page' : undefined} onClick={() => navigate(item)}
-        onPointerDown={event => {
-          if (event.pointerType !== 'touch' || !event.isPrimary) return
-          tap.current = { pointer: event.pointerId, item, x: event.clientX, y: event.clientY }
-        }}
-        onPointerUp={event => endTap(event, item)}>
+    <SidebarBrand name={boardName} monogram={monogram} theme={theme} />
+    <nav aria-label="Apps">{sections.map(item => (
+      <button type="button" key={item} aria-current={item === section ? 'page' : undefined} onClick={() => navigate(item)}>
         <span aria-hidden="true">{glyphs[item]}</span>{item}
       </button>
     ))}</nav>
+    <div className="sidebar-footer">
+      <button className="sidebar-fullscreen" type="button" aria-disabled={fullscreen.busy} aria-busy={fullscreen.busy}
+        onClick={fullscreen.toggle}>
+        {fullscreen.busy ? <Spinner /> : <span aria-hidden="true">{fullscreen.active ? '↙' : '⛶'}</span>}{fullscreen.label}
+      </button>
+    </div>
   </aside>
 }
 
@@ -159,15 +185,26 @@ const glanceWeekday = new Intl.DateTimeFormat(undefined, { weekday: 'long' })
 const glanceDate = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric' })
 const glanceDayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'narrow' })
 
-export function GlanceRail({ today, weather }: { today: Date; weather: WeatherState }) {
+export function GlanceRail({ today, weather, nextEvent, departureMinutes, nextMessage, monogram }: {
+  today: Date; weather: WeatherState; nextEvent?: Entry; departureMinutes: number; nextMessage: string; monogram?: string
+}) {
   const thisDate = dateKey(today)
   const timeParts = glanceTime.formatToParts(today)
   const hourMinute = timeParts.filter(part => part.type !== 'dayPeriod').map(part => part.value).join('').trim()
   const dayPeriod = timeParts.find(part => part.type === 'dayPeriod')?.value
   const start = weekStart(today, 0)
   const conditions = weather.failed ? undefined : weather.forecast
+  const nextDate = nextEvent ? new Date(nextEvent.date + 'T12:00:00') : undefined
+  const nextDay = nextEvent?.date === thisDate ? 'Today' : nextEvent?.date === dateKey(shift(today, 1)) ? 'Tomorrow'
+    : nextDate?.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })
+  const place = nextEvent?.location?.trim()
+  const departure = departureMinutes && nextEvent?.time && place &&
+    !/(https?:\/\/|google meet|online|virtual|zoom|microsoft teams)/i.test(place)
+    ? new Date(Date.parse(nextEvent.startsAt ?? nextEvent.date + 'T' + nextEvent.time) - departureMinutes * 60_000)
+    : undefined
 
   return <aside className="glance-rail" aria-label="At a glance">
+    {monogram && <span className="glance-monogram" aria-hidden="true">{monogram}</span>}
     <div className="glance-date">
       <p className="glance-weekday">{glanceWeekday.format(today)}</p>
       <time className="glance-clock" dateTime={today.toISOString()} aria-label={glanceTime.format(today)}>
@@ -184,6 +221,17 @@ export function GlanceRail({ today, weather }: { today: Date; weather: WeatherSt
         </div>
       })}
     </div>
+    <section className="glance-next" aria-label="Next Up">
+      <h2>Next Up</h2>
+      {nextEvent ? <>
+        <p className="glance-next-title"><AppearanceIcon appearance={nextEvent.appearance} />{nextEvent.title}</p>
+        <p>{nextDay} · {timeLabel(nextEvent.time)}</p>
+        {departure && Number.isFinite(departure.getTime()) && <p className="glance-departure">
+          Leave by {dateKey(departure) !== nextEvent.date && departure.toLocaleDateString(undefined, { weekday: 'short' }) + ' '}
+          {glanceTime.format(departure)}
+        </p>}
+      </> : <p>{nextMessage}</p>}
+    </section>
     {conditions && <div className="glance-weather">
       <p><span aria-hidden="true">{weatherGlyph(conditions.code)}</span> {degrees(conditions.temperature)}<span className="glance-unit">F</span></p>
       <p>{weather.place.name} · {condition(conditions.code)}</p>
@@ -199,7 +247,7 @@ function WeatherSummary({ weather }: { weather: WeatherState }) {
       <div className="temperature"><span aria-hidden="true">{weatherGlyph(data.code)}</span>{degrees(data.temperature)}</div>
       <p className="weather-line">{condition(data.code)} · Fahrenheit</p>
       <p className="weather-line">Today · {condition(data.days[0].code)} · High {degrees(data.days[0].high)} · Low {degrees(data.days[0].low)}</p>
-    </> : <p role="status">{weather.failed ? 'Forecast unavailable.' : 'Loading forecast…'}</p>}
+    </> : weather.failed ? <p role="status">Forecast unavailable.</p> : <LoadingStatus label="Loading forecast…" />}
     {weather.failed && data && <p className="widget-meta" role="status">Showing last forecast</p>}
   </>
 }
@@ -265,9 +313,10 @@ export function WeatherPage({ weather, now }: { weather: WeatherState; now: Date
     <div className="weather-detail"><WeatherSummary weather={weather} /></div>
     <form className="city-form" onSubmit={search}>
       <label>Forecast location<input value={query} onChange={event => setQuery(event.target.value)} placeholder="City or ZIP code" required minLength={2} /></label>
-      <button className="primary" disabled={status === 'Searching…'}>Search</button>
+      <button className="primary" disabled={status === 'Searching…'}>{status === 'Searching…' ? 'Searching…' : 'Search'}</button>
     </form>
-    {status && <p className="widget-meta" role="status">{status}</p>}
+    {status === 'Searching…' ? <LoadingStatus label="Searching for locations…" />
+      : status && <p className="widget-meta" role="status">{status}</p>}
     {matches.length > 0 && <ul className="city-results">{matches.map(place => <li key={place.id}><button className="quiet" onClick={() => {
       weather.selectPlace(place)
       setMatches([])
@@ -286,45 +335,51 @@ export function WeatherPage({ weather, now }: { weather: WeatherState; now: Date
   </section>
 }
 
-export function HomePage({ today, events, weather, photos, navigate, openEvent, lists, openList, toggle, order, onChange, meals, chores, toggleChore }: {
+export function HomePage({ today, events, calendarLoading, weather, photos, navigate, openEvent, openPhoto, lists, openList, toggle, busy, todos, order, onChange, meals, chores, householdLoading, profiles, toggleChore, openChore, quickAdd, notes, openNotes }: {
   today: Date; events: Entry[]; weather: WeatherState; photos: PhotoLibrary; navigate: (section: Section) => void; openEvent: (event: Entry) => void
-  lists: TodoList[]; openList: (id: string) => void; toggle: (listId: string, itemId: string) => void
+  calendarLoading: boolean; householdLoading: boolean
+  openPhoto: (id: string) => void
+  lists: TodoList[]; openList: (id: string) => void; toggle: (listId: string, itemId: string) => void; busy: (listId: string, itemId: string) => boolean
+  todos: TodoActions
   order: string[]; onChange: (order: string[]) => void
-  meals: MealPlan; chores: Chore[]; toggleChore: (id: string) => void
+  meals: MealPlan; chores: Chore[]; profiles: import('./household-types').Profile[]; toggleChore: (id: string) => void
+  openChore: (chore: Chore) => void
+  quickAdd: () => void
+  notes: ReturnType<typeof useNotes>
+  openNotes: () => void
 }) {
   const widgets: WidgetDefinition[] = [
+    { id: 'today', title: 'Today', action: 'Open to-dos', open: () => navigate('To-dos'),
+      content: <TodayTasks todos={todos} profiles={profiles} today={today} open={openList} /> },
     { id: 'calendar', title: 'Today’s calendar', action: 'Open calendar', open: () => navigate('Calendar'),
-      content: events.length ? <ul className="today-events">{events.map(event => <li key={event.id}><button onClick={() => openEvent(event)}>
-        <span>{timeLabel(event.time)}</span><strong>{event.title}</strong><small className={'member-badge ' + eventColorOf(event)}>{event.source === 'google' ? 'Google Calendar' : event.person}</small>
-      </button></li>)}</ul> : <p className="widget-meta">No events scheduled for today.</p> },
+      content: events.length ? <ul className="today-events">{events.map(event => <li key={event.id}><button data-appearance={event.appearance?.style} onClick={() => openEvent(event)}>
+        <span>{timeLabel(event.time)}</span><strong><AppearanceIcon appearance={event.appearance} />{event.title}</strong><small className={'member-badge ' + eventColorOf(event)}>{event.source === 'google' ? 'Google Calendar' : event.person}</small>
+      </button></li>)}</ul> : calendarLoading ? <LoadingStatus label="Loading today’s calendar…" /> : <p className="widget-meta">No events scheduled for today.</p> },
     { id: 'weather', title: 'Weather', action: 'View forecast', open: () => navigate('Weather'),
       className: 'weather-widget', content: <>
         <WeatherSummary weather={weather} />
         {weather.forecast && <HourlyForecast forecast={weather.forecast} now={today} limit={6} />}
       </> },
     { id: 'photos', title: 'Photos', action: 'Open photos', open: () => navigate('Photos'),
-      content: <PhotoMontage library={photos} /> },
+      content: <PhotoMontage library={photos} openPhoto={openPhoto} /> },
     { id: 'finances', title: 'Finances', action: 'Open finances', open: () => navigate('Finances'),
-      content: <p className="widget-meta">No accounts connected.</p> },
+      content: <p className="widget-meta">PIN-protected bills and renewals.</p> },
+    { id: 'notes', title: 'Family notes', action: 'Open notes', open: openNotes, content: <NotesList notes={notes} /> },
     { id: 'meals', title: 'Today’s meals', action: 'Plan meals', open: () => navigate('Meals'),
-      className: 'meal-widget', content: <MealSummary meals={meals} date={today} /> },
+      className: 'meal-widget', content: householdLoading ? <LoadingStatus label="Loading meals…" /> : <MealSummary meals={meals} date={today} /> },
     { id: 'chores', title: 'Today’s chores', action: 'Open chores', open: () => navigate('Chores'),
-      content: chores.length ? <ul className="todo-items">{chores.map(chore => <li key={chore.id}>
+      content: chores.length ? <ul className="todo-items">{chores.map(chore => {
+        const profile = profiles.find(member => member.id === chore.person)
+        return <li key={chore.id}>
         <label className={choreDone(chore, today) ? 'todo-complete' : undefined}>
           <input type="checkbox" checked={choreDone(chore, today)} onChange={() => toggleChore(chore.id)} />
-          <span>{chore.title} <small className={'member-badge ' + colorOf(chore.person)}>{chore.person}</small></span>
-        </label></li>)}</ul> : <p className="widget-meta">No chores due today.</p> },
+          <span>{chore.title} <small className={'member-badge ' + (profile?.color ?? 'violet')}>{profile?.name ?? 'Everyone'}</small></span>
+        </label><button className="quiet" type="button" aria-label={'Edit ' + chore.title} onClick={() => openChore(chore)}>Edit</button></li>})}</ul> : householdLoading ? <LoadingStatus label="Loading chores…" /> : <p className="widget-meta">No chores due today.</p> },
     ...lists.map(list => ({
       id: 'todo:' + list.id, title: list.name, action: 'Open list', open: () => openList(list.id),
-      content: <Checklist list={list} onToggle={id => toggle(list.id, id)} />,
+      content: <Checklist list={list} onToggle={id => toggle(list.id, id)} disabled={id => busy(list.id, id)}
+        describe={item => taskSummary(item, profiles, today)} />,
     })),
   ]
-  return <WidgetGrid widgets={widgets} order={order} onChange={onChange} />
-}
-
-export function FinancesPage() {
-  return <section className="app-panel">
-    <h1>Finances</h1><p>No accounts connected.</p>
-    <p className="widget-meta">Account linking and passcode access are pending.</p>
-  </section>
+  return <WidgetGrid widgets={widgets} order={order} onChange={onChange} quickAdd={quickAdd} />
 }

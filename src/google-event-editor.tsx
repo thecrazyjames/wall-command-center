@@ -2,10 +2,14 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { Entry } from './family'
 import { dateKey } from './family'
-import { googleEventColors } from './google-event'
+import { googleEventColors, googleEventPath, googleEventsPath, loadGoogleEvent } from './google-event'
 import type { EventSchedule, GoogleEventDetails, GoogleEventDraft, GoogleEventSave, GuestUpdates } from './google-event'
+import { DeleteGoogleEvent } from './google-event-delete'
+import { LoadingStatus } from './loading-status'
+import { AppearancePicker } from './appearance-picker'
+import type { Profile } from './household-types'
 
-const eventsPath = '/api/google-calendar/events'
+type EditScope = 'occurrence' | 'series'
 const repeatOptions = [
   ['', 'Does not repeat'], ['RRULE:FREQ=DAILY', 'Daily'], ['RRULE:FREQ=WEEKLY', 'Weekly'],
   ['RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', 'Weekdays'], ['RRULE:FREQ=MONTHLY', 'Monthly'], ['RRULE:FREQ=YEARLY', 'Yearly'],
@@ -22,15 +26,15 @@ function newDraft(item: Entry, timeZone: string): GoogleEventDraft {
     },
     location: '', description: '', guests: [], guestsCanInviteOthers: true, guestsCanModify: false,
     guestsCanSeeOtherGuests: true, useDefaultReminders: true, reminders: [], recurrence: [],
-    transparency: 'opaque', visibility: 'default', colorId: '',
+    transparency: 'opaque', visibility: 'default', colorId: '', appearance: item.appearance, assignee: item.assignee,
   }
 }
 
-export function GoogleEventEditor({ item, timeZone, saving, onSaving, onSaved, onCancel }: {
-  item: Entry; timeZone: string; saving: boolean; onSaving: (saving: boolean) => void
-  onSaved: (date: string) => void; onCancel: () => void
+export function GoogleEventEditor({ item, profiles, timeZone, saving, onSaving, onSaved, onDeleted, onCancel }: {
+  item: Entry; profiles: Profile[]; timeZone: string; saving: boolean; onSaving: (saving: boolean) => void
+  onSaved: (date: string) => void; onDeleted: (series: boolean) => void; onCancel: () => void
 }) {
-  const [scope, setScope] = useState('occurrence')
+  const [scope, setScope] = useState<EditScope>('occurrence')
   const [revision, setRevision] = useState(0)
   const [details, setDetails] = useState<GoogleEventDetails>()
   const [loadError, setLoadError] = useState('')
@@ -39,11 +43,9 @@ export function GoogleEventEditor({ item, timeZone, saving, onSaving, onSaved, o
   useEffect(() => {
     if (!id) return
     const controller = new AbortController()
-    fetch(eventsPath + '/' + encodeURIComponent(id) + '?scope=' + scope, { signal: controller.signal })
-      .then(async response => {
-        const result = await response.json()
-        if (!response.ok) throw new Error(result.error || 'Google Calendar could not load this event.')
-        if (!controller.signal.aborted) setDetails(result as GoogleEventDetails)
+    loadGoogleEvent(id, scope, controller.signal)
+      .then(result => {
+        if (!controller.signal.aborted) setDetails(result)
       })
       .catch(error => {
         if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : 'Could not load this event.')
@@ -60,23 +62,23 @@ export function GoogleEventEditor({ item, timeZone, saving, onSaving, onSaved, o
 
   if (id && !details) return <div className="google-event-loading">
     <h2 id="editor-title">{item.title}</h2>
-    <p role={loadError ? 'alert' : 'status'}>{loadError || 'Loading event details from Google Calendar…'}</p>
+    {loadError ? <p role="alert">{loadError}</p> : <LoadingStatus label="Loading event details from Google Calendar…" />}
     <div className="dialog-actions">
       <button type="button" className="quiet" onClick={onCancel}>Close</button>
       {loadError && <button type="button" className="primary" onClick={() => reload()}>Try again</button>}
     </div>
   </div>
 
-  return <GoogleEventForm key={details?.id ?? item.id} item={item} details={details}
+  return <GoogleEventForm key={details?.id ?? item.id} item={item} profiles={profiles} details={details}
     initial={details?.draft ?? newDraft(item, timeZone)} scope={scope}
     changeScope={details?.isOccurrence || scope === 'series' ? reload : undefined}
-    reload={() => reload()} saving={saving} onSaving={onSaving} onSaved={onSaved} onCancel={onCancel} />
+    reload={() => reload()} saving={saving} onSaving={onSaving} onSaved={onSaved} onDeleted={onDeleted} onCancel={onCancel} />
 }
 
-function GoogleEventForm({ item, initial, details, scope, changeScope, reload, saving, onSaving, onSaved, onCancel }: {
-  item: Entry; initial: GoogleEventDraft; details?: GoogleEventDetails; scope: string
-  changeScope?: (scope: string) => void; reload: () => void; saving: boolean; onSaving: (saving: boolean) => void
-  onSaved: (date: string) => void; onCancel: () => void
+function GoogleEventForm({ item, profiles, initial, details, scope, changeScope, reload, saving, onSaving, onSaved, onDeleted, onCancel }: {
+  item: Entry; profiles: Profile[]; initial: GoogleEventDraft; details?: GoogleEventDetails; scope: EditScope
+  changeScope?: (scope: EditScope) => void; reload: () => void; saving: boolean; onSaving: (saving: boolean) => void
+  onSaved: (date: string) => void; onDeleted: (series: boolean) => void; onCancel: () => void
 }) {
   const [draft, setDraft] = useState(initial)
   const [guestText, setGuestText] = useState('')
@@ -87,6 +89,7 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
   const [customRules, setCustomRules] = useState(initialRepeat)
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const canEdit = details?.canEdit ?? true
   const readOnly = saving || !canEdit
   const { schedule } = draft
@@ -116,7 +119,7 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
     return next
   }
 
-  function chooseScope(next: string) {
+  function chooseScope(next: EditScope) {
     if (JSON.stringify(draft) !== JSON.stringify(initial) || repeatMode !== (repeatOptions.some(([value]) => value === initialRepeat) ? initialRepeat : 'custom') ||
       customRules !== initialRepeat || guestText.trim() || meeting !== 'keep') {
       setError('Save or cancel your changes before choosing a different part of the series.')
@@ -127,7 +130,7 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (readOnly || conflict) return
+    if (readOnly || conflict || confirmingDelete) return
     setError('')
     const recurrence = details?.isOccurrence ? initial.recurrence
       : repeatMode === 'custom' ? customRules.split(/\r?\n/).map(rule => rule.trim()).filter(Boolean)
@@ -139,7 +142,7 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
     update('guests', guests)
     onSaving(true)
     try {
-      const response = await fetch(details ? eventsPath + '/' + encodeURIComponent(details.id) : eventsPath, {
+      const response = await fetch(details ? googleEventPath(details.id) : googleEventsPath, {
         method: details ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json', ...(details && { 'If-Match': details.etag }) },
         body: JSON.stringify(details ? payload : { ...payload, id: item.id.replaceAll('-', '') }),
@@ -159,13 +162,13 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
     }
   }
 
-  return <form className="google-event-form" onSubmit={save}>
+  return <><form className="google-event-form" onSubmit={save}>
     <header>
       <h2 id="editor-title">{details ? 'Edit event' : 'Add event'}</h2>
       <p className="widget-meta">Family · Google Calendar</p>
     </header>
     {changeScope && <label>Edit repeating event
-      <select value={scope} disabled={saving} onChange={event => chooseScope(event.target.value)}>
+      <select value={scope} disabled={saving} onChange={event => chooseScope(event.target.value === 'series' ? 'series' : 'occurrence')}>
         <option value="occurrence">This event</option><option value="series">Entire series</option>
       </select>
     </label>}
@@ -174,6 +177,12 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
     <fieldset disabled={readOnly} className="event-fields">
       <label>Event name<input value={draft.title} required={!details || Boolean(initial.title)} maxLength={1024}
         onChange={event => update('title', event.target.value)} /></label>
+      <AppearancePicker value={draft.appearance} change={appearance => update('appearance', appearance)} />
+      <label>Who is it for on Family Board?<select value={draft.assignee ?? ''} onChange={event => update('assignee', event.target.value)}>
+        <option value="">Everyone</option>
+        {profiles.filter(profile => profile.id !== 'Everyone').map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+        {draft.assignee && !profiles.some(profile => profile.id === draft.assignee) && <option value={draft.assignee}>Saved profile</option>}
+      </select></label>
       <label className="event-check"><input type="checkbox" checked={schedule.allDay} onChange={event => updateSchedule('allDay', event.target.checked)} />All day</label>
       <div className="form-row">
         <label>Start date<input type="date" required value={schedule.startDate} onChange={event => moveStartDate(event.target.value)} /></label>
@@ -283,6 +292,8 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
     {details?.htmlLink && <a href={details.htmlLink} target="_blank" rel="noreferrer">Open in Google Calendar</a>}
     {error && <p className="event-error" role="alert">{error}</p>}
     <div className="dialog-actions">
+      {details?.canEdit && <button type="button" className="quiet delete" disabled={saving || conflict}
+        onClick={() => setConfirmingDelete(true)}>{details.isSeries ? 'Delete series' : 'Delete event'}</button>}
       <button type="button" className="quiet" disabled={saving} onClick={onCancel}>{canEdit ? 'Cancel' : 'Close'}</button>
       {conflict && <button type="button" className="quiet" onClick={reload}>Reload event</button>}
       {canEdit && <button type="submit" className="primary" disabled={saving || conflict}>
@@ -290,4 +301,7 @@ function GoogleEventForm({ item, initial, details, scope, changeScope, reload, s
       </button>}
     </div>
   </form>
+  {confirmingDelete && details && item.googleEventId && <DeleteGoogleEvent originalId={item.googleEventId} initial={details}
+    busy={saving} onBusy={onSaving} cancel={() => setConfirmingDelete(false)} reload={reload} onDeleted={onDeleted} />}
+  </>
 }

@@ -27,6 +27,8 @@ type Feed = { events: Entry[]; status: 'unconfigured' | 'unavailable' | 'connect
 type GoogleCalendarStatus = {
   configured: boolean
   connected: boolean
+  driveConfigured: boolean
+  driveConnected: boolean
   canConnectHere: boolean
   timeZone: string
 }
@@ -52,14 +54,17 @@ export function useGoogleCalendarStatus(checkOnSettings: boolean) {
   return { status, failed }
 }
 
-export function useCalendarFeed(first: Date, last: Date, revision: number) {
+export function useCalendarFeed(first: Date, last: Date, revision: number, active = true) {
   const range = 'from=' + dateKey(first) + '&through=' + dateKey(last)
   const [results, setResults] = useState<Record<string, Feed>>({})
   useEffect(() => {
+    if (!active) return
     const controller = new AbortController()
     async function load() {
       try {
-        const response = await fetch('/api/calendar?' + range, { signal: controller.signal })
+        const response = await fetch('/api/calendar?' + range, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        })
         if (!response.ok) throw new Error('Calendar unavailable')
         const data = await response.json() as Feed
         if (!controller.signal.aborted) setResults(previous => ({ ...previous, [range]: data }))
@@ -76,6 +81,6 @@ export function useCalendarFeed(first: Date, last: Date, revision: number) {
       controller.abort()
       window.clearInterval(timer)
     }
-  }, [range, revision])
+  }, [range, revision, active])
   return results[range]
 }

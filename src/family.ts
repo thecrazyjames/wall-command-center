@@ -1,3 +1,5 @@
+import type { Appearance } from './appearance.js'
+
 export const people = [
   { name: 'Everyone', color: 'violet', initial: '✦' },
   { name: 'Mom', color: 'coral', initial: 'M' },
@@ -8,9 +10,12 @@ export const people = [
 export type Person = typeof people[number]['name']
 export type Entry = {
   id: string; title: string; date: string; time: string; person: Person; source?: 'google'
-  googleEventId?: string; colorId?: string
+  googleEventId?: string; colorId?: string; startsAt?: string; endsAt?: string; location?: string; appearance?: Appearance
+  assignee?: string
 }
-export type Chore = { id: string; title: string; person: Person; done: boolean; repeat?: 'daily' | 'weekly'; weekday?: number; completedOn?: string }
+export const routines = ['Morning', 'Bedtime'] as const
+export type Routine = typeof routines[number]
+export type Chore = { id: string; title: string; person: string; done: boolean; repeat?: 'daily' | 'weekly'; weekday?: number; completedOn?: string; routine?: Routine }
 
 export function shift(date: Date, days: number) {
   const result = new Date(date)
@@ -52,6 +57,17 @@ export function timeLabel(time: string) {
   const [hours, minutes] = time.split(':').map(Number)
   return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
     .format(new Date(2000, 0, 1, hours, minutes))
+}
+
+export function nextFamilyEvent(events: Entry[], now: Date) {
+  const today = dateKey(now)
+  const end = dateKey(shift(now, 13))
+  const upcoming = events.filter(event => event.date >= today && event.date <= end)
+  const candidates = upcoming.filter(event => event.time
+    ? Date.parse(event.startsAt ?? event.date + 'T' + event.time) >= now.getTime()
+    : event.date > today)
+  candidates.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time))
+  return candidates[0] ?? upcoming.find(event => event.date === today && !event.time)
 }
 
 export function choreDue(chore: Chore, date: Date) {

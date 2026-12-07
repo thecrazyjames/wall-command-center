@@ -1,14 +1,9 @@
 import { useEffect, useState } from 'react'
+import { LoadingStatus } from './loading-status'
+import type { ReactNode } from 'react'
 import { dateKey, shift } from './family'
 
-type Recipe = {
-  id: string
-  name: string
-  category: string
-  ingredients: string[]
-  instructions?: string
-  imageUrl?: string | null
-}
+import type { Recipe } from './household-types'
 type DailyRecipe = { date: string; recipe: Recipe; yesterdayId?: string }
 
 const recipeCategories = {
@@ -16,7 +11,7 @@ const recipeCategories = {
   Lunch: ['Starter', 'Seafood', 'Pasta', 'Vegan', 'Vegetarian'],
   Dinner: ['Beef', 'Chicken', 'Goat', 'Lamb', 'Pork', 'Seafood', 'Pasta', 'Vegan', 'Vegetarian'],
 } as const
-type MealType = keyof typeof recipeCategories
+export type MealType = keyof typeof recipeCategories
 
 const storageKey = 'family-board.daily-recipe.v2'
 const typeKey = 'family-board.recipe-type'
@@ -140,7 +135,9 @@ function initialMealType(): MealType {
   return 'Dinner'
 }
 
-export function DailyRecipeCard({ today }: { today: Date }) {
+export function DailyRecipeCard({ today, onPlan, favorite }: {
+  today: Date; onPlan: (recipe: Recipe, mealType: MealType) => void; favorite: (recipe: Recipe) => ReactNode
+}) {
   const day = dateKey(today)
   const yesterday = dateKey(shift(today, -1))
   const [mealType, setMealType] = useState(initialMealType)
@@ -199,9 +196,13 @@ export function DailyRecipeCard({ today }: { today: Date }) {
       </details>}
       <a className="recipe-directions" href={mealDb + '/meal/' + recipe.id} target="_blank" rel="noreferrer">Directions on TheMealDB <span className="widget-meta">(opens in a new tab)</span></a>
     </>}
-    {loading && <p role="status">{recipe ? 'Looking for another recipe…' : 'Looking up today’s recipe…'}</p>}
+    {loading && <LoadingStatus label={recipe ? 'Looking for another recipe…' : 'Looking up today’s recipe…'} />}
     {current?.failed && <p role="status">{recipe ? (refresh?.skipId ? 'Couldn’t find another recipe. Your current pick is still here.' : 'Cooking instructions couldn’t load. Use the recipe link for directions.') : 'Today’s recipe is unavailable.'}</p>}
-    {(recipe || current?.failed) && <button className="quiet" type="button" disabled={loading}
-      onClick={tryAnother}>{recipe ? 'Try another recipe' : 'Try again'}</button>}
+    {(recipe || current?.failed) && <div className="recipe-actions">
+      {recipe && <button className="primary" type="button" disabled={loading} onClick={() => onPlan(recipe, mealType)}>Plan this recipe</button>}
+      {!loading && recipe && favorite(recipe)}
+      <button className="quiet" type="button" disabled={loading}
+        onClick={tryAnother}>{recipe ? 'Try another recipe' : 'Try again'}</button>
+    </div>}
   </aside>
 }

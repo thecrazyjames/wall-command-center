@@ -1,18 +1,19 @@
 ﻿import { createHash, randomBytes } from 'node:crypto'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Connect, Plugin } from 'vite'
-import { buildEventPatch, describeEvent, readEventBody } from './google-calendar-events.js'
+import { buildEventPatch, describeEvent, eventAppearance, eventAssignee, readEventBody } from './google-calendar-events.js'
 import type { GoogleDate, GoogleEvent } from './google-calendar-events.js'
+import { driveFolderProblem, driveFolderRequest, driveReadScope, isDriveId } from './google-drive-photos.js'
+import type { DrivePhotoAccess } from './google-drive-photos.js'
+import { googleOAuthSession } from './google-oauth-session.js'
+import { googleGroceryMail } from './google-grocery-mail.js'
 import { dateKey, shift } from './src/family.js'
 import type { Entry } from './src/family.js'
 
 const scope = 'https://www.googleapis.com/auth/calendar.events.owned'
 const route = '/api/google-calendar'
-const tokenFile = resolve('.env.google-calendar-oauth.local')
-
-type Token = { access_token?: string; expires_in?: number; refresh_token?: string; scope?: string; error?: string }
 type GoogleList = { items?: GoogleEvent[]; nextPageToken?: string; accessRole?: string }
+type Login = { state: string; verifier: string; redirectUri: string; until: number; purpose: 'calendar' | 'drive' | 'gmail' }
 const eventPath = /^\/api\/google-calendar\/events\/([a-zA-Z0-9_-]{1,1024})$/
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
@@ -30,12 +31,16 @@ function entriesFor(item: GoogleEvent, first: Date, last: Date): Entry[] {
   const lastDate = dateKey(new Date(Math.max(start.getTime(), end.getTime() - 1)))
   const startDate = dateKey(start)
   const entries: Entry[] = []
+  const appearance = eventAppearance(item)
+  const assignee = eventAssignee(item)
   for (let day = start < first ? first : new Date(startDate + 'T00:00:00'); day <= last; day = shift(day, 1)) {
     const date = dateKey(day)
     if (date > lastDate) break
     entries.push({ id: 'google-api-' + item.id + '-' + date, title: item.summary || 'Calendar event',
       date, time: !allDay && date === startDate ? start.toTimeString().slice(0, 5) : '', person: 'Everyone',
-      source: 'google', googleEventId: item.id, colorId: item.colorId })
+      source: 'google', googleEventId: item.id, colorId: item.colorId, appearance, assignee,
+      startsAt: !allDay && date === startDate ? start.toISOString() : undefined,
+      endsAt: !allDay && date === startDate ? end.toISOString() : undefined, location: item.location })
   }
   return entries
 }
@@ -62,64 +67,23 @@ function legacyEventPayload(input: unknown) {
   } catch { return null }
 }
 
-export function googleCalendarWrite(env: Record<string, string>, allowedHosts: string[]): Plugin {
+export function googleCalendarWrite(env: Record<string, string>, allowedHosts: string[]) {
   const clientId = env.GOOGLE_CALENDAR_CLIENT_ID?.trim()
   const clientSecret = env.GOOGLE_CALENDAR_CLIENT_SECRET?.trim()
   const calendarId = env.GOOGLE_CALENDAR_ID?.trim()
+  const driveFolder = env.FAMILY_BOARD_DRIVE_FOLDER_ID?.trim()
+  const driveConfigured = Boolean(clientId && clientSecret && driveFolder && isDriveId(driveFolder))
   const configured = Boolean(clientId && clientSecret && calendarId)
   const eventsUrl = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(calendarId ?? '') + '/events'
-  let refreshToken: string | undefined
-  let access: { value: string; until: number } | undefined
-  let pendingRefresh: Promise<string> | undefined
-  let login: { state: string; verifier: string; redirectUri: string; until: number } | undefined
-  if (configured) {
-    try {
-      const saved = JSON.parse(readFileSync(tokenFile, 'utf8'))
-      if (saved.clientId === clientId && saved.calendarId === calendarId && typeof saved.refreshToken === 'string') {
-        refreshToken = saved.refreshToken
-      }
-    } catch { /* First connection or unreadable local token. */ }
-  }
-
-  async function tokenRequest(params: Record<string, string>) {
-    const response = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST', body: new URLSearchParams({ ...params, client_id: clientId ?? '', client_secret: clientSecret ?? '' }),
-      signal: AbortSignal.timeout(10_000), redirect: 'error',
-    })
-    const token = await response.json() as Token
-    if (!response.ok || !token.access_token) {
-      if (params.grant_type === 'refresh_token' && token.error === 'invalid_grant') {
-        refreshToken = undefined
-        access = undefined
-      }
-      throw new Error('Google authorization failed')
-    }
-    return token
-  }
-
-  function accessToken() {
-    if (access && Date.now() < access.until) return Promise.resolve(access.value)
-    if (!refreshToken) return Promise.reject(new Error('Google is disconnected'))
-    if (!pendingRefresh) {
-      pendingRefresh = tokenRequest({ grant_type: 'refresh_token', refresh_token: refreshToken }).then(token => {
-        const value = token.access_token!
-        access = { value, until: Date.now() + (token.expires_in ?? 3600) * 1000 - 60_000 }
-        return value
-      }).finally(() => { pendingRefresh = undefined })
-    }
-    return pendingRefresh
-  }
-
-  async function googleFetch(url: string, init?: RequestInit) {
-    const bearer = await accessToken()
-    const options = { ...init, signal: AbortSignal.timeout(10_000), redirect: 'error' as const,
-      headers: { ...init?.headers, Authorization: 'Bearer ' + bearer } }
-    const response = await fetch(url, options)
-    if (response.status === 401) {
-      access = undefined
-      return fetch(url, { ...options, headers: { ...options.headers, Authorization: 'Bearer ' + await accessToken() } })
-    }
-    return response
+  const calendar = googleOAuthSession({ file: resolve('.env.google-calendar-oauth.local'), clientId, clientSecret, calendarId, defaultScope: scope })
+  const photoAccount = googleOAuthSession({ file: resolve('.env.google-drive-oauth.local'), clientId, clientSecret, defaultScope: driveReadScope })
+  const gmail = googleGroceryMail(env)
+  const logins = new Map<Login['purpose'], Login>()
+  const googleFetch = calendar.fetch
+  const driveSession = () => photoAccount.hasScope(driveReadScope) ? photoAccount : calendar
+  const drive: DrivePhotoAccess = {
+    connected: () => driveSession().hasScope(driveReadScope),
+    fetch: (url, init) => driveSession().fetch(url, init),
   }
 
   const middleware: Connect.NextHandleFunction = (req, res, next) => {
@@ -128,7 +92,7 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
     const local = /^127\.0\.0\.1:\d{1,5}$/.test(host)
     const localhost = /^localhost:\d{1,5}$/.test(host)
     const origin = local || localhost ? 'http://' + host : allowedHosts.includes(host) ? 'https://' + host : null
-    const apiRead = url.pathname === '/api/calendar' && req.method === 'GET' && configured && refreshToken
+    const apiRead = url.pathname === '/api/calendar' && req.method === 'GET' && configured && calendar.connected()
     if (!url.pathname.startsWith(route + '/') && !apiRead) return next()
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('Referrer-Policy', 'no-referrer')
@@ -152,7 +116,7 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
         const last = dayFrom(through)
         if (!first || !last || last < first || last > shift(first, 366)) return send(400, { error: 'Invalid date range' })
         const params = new URLSearchParams({ timeMin: first.toISOString(), timeMax: shift(last, 1).toISOString(),
-          singleEvents: 'true', maxResults: '2500', fields: 'items(id,summary,start,end,status,colorId),nextPageToken' })
+          singleEvents: 'true', maxResults: '2500', fields: 'items(id,summary,start,end,status,colorId,location,extendedProperties(private)),nextPageToken' })
         const events: Entry[] = []
         try {
           for (let page = 0; page < 10; page++) {
@@ -167,36 +131,51 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
         } catch { return next() }
       }
       if (url.pathname === route + '/status' && req.method === 'GET') {
-        return send(200, { configured, connected: Boolean(refreshToken), canConnectHere: local, timeZone })
+        return send(200, { configured, connected: configured && calendar.connected(), canConnectHere: local, timeZone,
+          driveConfigured, driveConnected: driveConfigured && drive.connected() })
       }
       if (url.pathname === route + '/callback' && req.method === 'GET') {
-        const transaction = login
+        const state = url.searchParams.get('state')
+        const transaction = [...logins.values()].find(login => login.state === state)
         if (!local || !transaction || transaction.until < Date.now() ||
-          url.searchParams.get('state') !== transaction.state ||
           transaction.redirectUri !== 'http://' + req.headers.host + route + '/callback') return send(400, { error: 'Sign-in expired. Start again in Settings.' })
-        login = undefined
+        logins.delete(transaction.purpose)
         const code = url.searchParams.get('code')
-        if (!code) return returnToSettings('error')
+        if (transaction.purpose === 'gmail') {
+          const result = code ? await gmail.finish(code, transaction.verifier, transaction.redirectUri) : 'gmail-error'
+          return returnToSettings(result)
+        }
+        const forDrive = transaction.purpose === 'drive'
+        const session = forDrive ? photoAccount : calendar
+        const signInError = forDrive ? 'drive-error' : 'error'
+        if (!code) return returnToSettings(signInError)
         try {
-          const token = await tokenRequest({ code, grant_type: 'authorization_code', code_verifier: transaction.verifier,
+          const token = await session.exchange({ code, grant_type: 'authorization_code', code_verifier: transaction.verifier,
             redirect_uri: transaction.redirectUri })
-          if (!token.refresh_token || !token.scope?.split(' ').includes(scope)) return returnToSettings('error')
-          const check = await fetch(eventsUrl + '?maxResults=1&fields=accessRole', {
+          const granted = token.scope?.split(/\s+/) ?? []
+          if (!granted.includes(forDrive ? driveReadScope : scope)) return returnToSettings(forDrive ? 'drive-permission' : 'error')
+          if (!token.refresh_token) return returnToSettings(signInError)
+          const options = {
             headers: { Authorization: 'Bearer ' + token.access_token }, signal: AbortSignal.timeout(10_000), redirect: 'error',
-          })
-          if (!check.ok || (await check.json() as GoogleList).accessRole !== 'owner') return returnToSettings('calendar')
-          const temp = tokenFile + '.tmp'
-          writeFileSync(temp, JSON.stringify({ clientId, calendarId, refreshToken: token.refresh_token }), { mode: 0o600 })
-          renameSync(temp, tokenFile)
-          refreshToken = token.refresh_token
-          access = { value: token.access_token!, until: Date.now() + (token.expires_in ?? 3600) * 1000 - 60_000 }
-          return returnToSettings('connected')
-        } catch { return returnToSettings('error') }
+          } as const
+          if (forDrive && driveFolder) {
+            const problem = await driveFolderProblem(await fetch(driveFolderRequest(driveFolder), options))
+            if (problem) return returnToSettings(problem)
+          } else {
+            const check = await fetch(eventsUrl + '?maxResults=1&fields=accessRole', options)
+            if (!check.ok || (await check.json() as GoogleList).accessRole !== 'owner') return returnToSettings('calendar')
+            const previous = calendar.current()
+            // Keep the photo connection from older installations that used one combined grant.
+            if (previous?.scopes.includes(driveReadScope) && !photoAccount.hasScope(driveReadScope)) photoAccount.save(previous)
+          }
+          session.save({ refreshToken: token.refresh_token, scopes: granted }, token)
+          return returnToSettings(forDrive ? 'drive-connected' : 'connected')
+        } catch { return returnToSettings(signInError) }
       }
       const eventId = url.pathname.match(eventPath)?.[1]
       const eventEndpoint = eventId && eventsUrl + '/' + encodeURIComponent(eventId)
       if (eventEndpoint && req.method === 'GET') {
-        if (!refreshToken) return send(401, { error: 'Connect Google Calendar in Settings to edit this event.' })
+        if (!calendar.connected()) return send(401, { error: 'Connect Google Calendar in Settings to edit this event.' })
         const response = await googleFetch(eventEndpoint)
         if (response.status === 404 || response.status === 410) return send(404, { error: 'This event is no longer on the Family calendar.' })
         if (!response.ok) return send(502, { error: 'Google Calendar could not load this event.' })
@@ -209,28 +188,46 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
         if (event.status === 'cancelled' || !event.start || !event.end) return send(404, { error: 'This event is no longer on the Family calendar.' })
         return send(200, describeEvent(event, timeZone))
       }
-      if (req.method !== 'POST' && !(eventEndpoint && req.method === 'PATCH')) return send(405, { error: 'Method not allowed' })
-      if (req.headers.origin !== origin) return send(403, { error: 'Open Family Board directly to use this action.' })
-      if (!configured) return send(503, { error: 'Google Calendar credentials are missing.' })
+      const deleting = req.method === 'DELETE' && Boolean(eventEndpoint)
+      if (req.method !== 'POST' && !(eventEndpoint && req.method === 'PATCH') && !deleting) return send(405, { error: 'Method not allowed' })
+      if (req.headers.origin !== origin || req.headers['sec-fetch-site'] === 'cross-site') return send(403, { error: 'Open Family Board directly to use this action.' })
       if (url.pathname === route + '/connect') {
         if (!local) return send(403, { error: 'Start Google sign-in on the PC using the local Family Board URL.' })
+        const wantsDrive = url.searchParams.get('drive') === '1'
+        const wantsGmail = url.searchParams.get('gmail') === '1'
+        if (wantsDrive && wantsGmail) return send(400, { error: 'Choose one Google connection.' })
+        if (wantsGmail && !gmail.configured) return send(503, { error: 'Configure the grocery email address and Google OAuth credentials first.' })
+        if (wantsDrive && !driveConfigured) return send(503, { error: 'Configure your Google Drive photo folder first.' })
+        if (!wantsGmail && !wantsDrive && !configured) return send(503, { error: 'Google Calendar credentials are missing.' })
         const redirectUri = origin + route + '/callback'
-        login = { state: randomBytes(32).toString('base64url'), verifier: randomBytes(48).toString('base64url'),
-          redirectUri, until: Date.now() + 10 * 60_000 }
+        const login: Login = { state: randomBytes(32).toString('base64url'), verifier: randomBytes(48).toString('base64url'),
+          redirectUri, until: Date.now() + 10 * 60_000, purpose: wantsGmail ? 'gmail' : wantsDrive ? 'drive' : 'calendar' }
+        logins.set(login.purpose, login)
         const params = new URLSearchParams({ client_id: clientId!, redirect_uri: redirectUri, response_type: 'code',
-          scope, access_type: 'offline', prompt: 'consent', state: login.state, code_challenge_method: 'S256',
+          scope: wantsGmail ? gmail.scopes : wantsDrive ? driveReadScope : scope, access_type: 'offline',
+          prompt: wantsGmail || wantsDrive ? 'select_account consent' : 'consent',
+          state: login.state, code_challenge_method: 'S256',
           code_challenge: createHash('sha256').update(login.verifier).digest('base64url') })
+        if (wantsGmail && gmail.sender) params.set('login_hint', gmail.sender)
         return send(200, { url: 'https://accounts.google.com/o/oauth2/v2/auth?' + params })
       }
+      if (!configured) return send(503, { error: 'Google Calendar credentials are missing.' })
       const updating = Boolean(eventEndpoint && req.method === 'PATCH')
-      if (!updating && url.pathname !== route + '/events') return send(404, { error: 'Unknown calendar action' })
-      if (!refreshToken) return send(401, { error: 'Connect Google Calendar in Settings before saving.' })
-      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'Expected JSON' })
-      const body = await readEventBody(req)
-      if (updating && eventEndpoint) {
+      if (!updating && !deleting && url.pathname !== route + '/events') return send(404, { error: 'Unknown calendar action' })
+      if (!calendar.connected()) return send(401, { error: 'Connect Google Calendar in Settings before changing events.' })
+      if (!deleting && !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'Expected JSON' })
+      const body = deleting ? undefined : await readEventBody(req)
+      if ((updating || deleting) && eventEndpoint) {
         const etag = req.headers['if-match']
-        const conflict = 'This event changed in Google Calendar. Reload the event before saving your changes.'
-        if (typeof etag !== 'string' || !/^"[\x21\x23-\x7e]{1,240}"$/.test(etag)) return send(428, { error: 'Reload the event before saving.' })
+        const conflict = deleting ? 'This event changed in Google Calendar. Reload it before deleting.'
+          : 'This event changed in Google Calendar. Reload the event before saving your changes.'
+        if (typeof etag !== 'string' || !/^"[\x21\x23-\x7e]{1,240}"$/.test(etag)) return send(428, {
+          error: deleting ? 'Reload the event before deleting.' : 'Reload the event before saving.',
+        })
+        const requestedScope = url.searchParams.get('scope')
+        if (deleting && requestedScope !== 'event' && requestedScope !== 'occurrence' && requestedScope !== 'series') {
+          return send(400, { error: 'Choose which event to delete.' })
+        }
         const current = await googleFetch(eventEndpoint)
         if (current.status === 404 || current.status === 410) return send(404, { error: 'This event is no longer on the Family calendar.' })
         if (!current.ok) return send(502, { error: 'Google Calendar could not load this event.' })
@@ -238,6 +235,23 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
         if (event.status === 'cancelled' || !event.start || !event.end) return send(404, { error: 'This event is no longer on the Family calendar.' })
         if (!describeEvent(event, timeZone).canEdit) return send(403, { error: 'This event is managed by its organizer. Open it in Google Calendar.' })
         if (etag !== event.etag) return send(412, { error: conflict })
+        if (deleting) {
+          const actualScope = event.recurringEventId ? 'occurrence' : event.recurrence?.length ? 'series' : 'event'
+          if (actualScope !== requestedScope) return send(412, { error: conflict })
+          // Cancel the specific instance to create a recurring exception. Delete a series by its parent ID.
+          const occurrence = actualScope === 'occurrence'
+          const response = await googleFetch(eventEndpoint + '?sendUpdates=all', occurrence ? {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json', 'If-Match': etag },
+            body: JSON.stringify({ status: 'cancelled' }),
+          } : { method: 'DELETE', headers: { 'If-Match': etag } })
+          if (response.status === 412) return send(412, { error: conflict })
+          if (response.status === 403) return send(403, { error: 'Google Calendar refused this deletion. Check the calendar permissions.' })
+          if (response.status === 404 || response.status === 410) return send(404, { error: 'This event is no longer on the Family calendar.' })
+          if (!response.ok || (occurrence && (await response.json() as GoogleEvent).status !== 'cancelled')) {
+            return send(502, { error: 'Google Calendar did not confirm the deletion. Reload the event to check.' })
+          }
+          return send(200, { deleted: true })
+        }
         const update = buildEventPatch(body, timeZone, event)
         if ('error' in update) return send(400, update)
         if (!Object.keys(update.patch).length) return send(200, { saved: true })
@@ -296,14 +310,15 @@ export function googleCalendarWrite(env: Record<string, string>, allowedHosts: s
       }
       if (!response.ok) return send(502, { error: 'Google Calendar did not confirm the save. Please try again.' })
       send(201, { saved: true })
-    })().catch(() => send(502, { error: refreshToken
+    })().catch(() => send(502, { error: calendar.connected()
       ? 'Google Calendar is unavailable. Please try again.'
       : 'Google Calendar is disconnected. Reconnect it in Settings.' }))
   }
 
-  return {
+  const plugin: Plugin = {
     name: 'family-google-calendar-write',
     configureServer(server) { server.middlewares.use(middleware) },
     configurePreviewServer(server) { server.middlewares.use(middleware) },
   }
+  return { plugin, drive, gmail }
 }

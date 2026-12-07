@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { googleEventColors } from './src/google-event.js'
+import { appearanceFrom, validAppearance } from './src/appearance.js'
+import { todoId } from './src/household-types.js'
 import type { EventReminder, EventSchedule, GoogleEventDetails, GoogleEventDraft, Guest, GuestUpdates } from './src/google-event.js'
 
 export type GoogleDate = { date?: string; dateTime?: string; timeZone?: string }
@@ -26,6 +28,7 @@ export type GoogleEvent = {
   transparency?: GoogleEventDraft['transparency']
   visibility?: GoogleEventDraft['visibility']
   colorId?: string
+  extendedProperties?: { private?: Record<string, string | null> }
   htmlLink?: string
   hangoutLink?: string
   conferenceData?: { entryPoints?: { entryPointType: string; uri: string }[] }
@@ -40,13 +43,13 @@ type EventPatch = Partial<Omit<GoogleEvent, 'conferenceData' | 'colorId'>> & {
   conferenceData?: { createRequest: { requestId: string; conferenceSolutionKey: { type: 'hangoutsMeet' } } } | null
 }
 
-export async function readEventBody(req: IncomingMessage): Promise<unknown> {
+export async function readEventBody(req: IncomingMessage, maxBytes = 384 * 1024): Promise<unknown> {
   const bytes: Buffer[] = []
   let length = 0
   for await (const chunk of req) {
     const buffer = Buffer.from(chunk)
     length += buffer.length
-    if (length > 384 * 1024) return undefined
+    if (length > maxBytes) return undefined
     bytes.push(buffer)
   }
   try { return JSON.parse(Buffer.concat(bytes).toString('utf8')) } catch { return undefined }
@@ -59,6 +62,16 @@ function safeLink(value: string | undefined, hosts?: string[]) {
     if (url.protocol === 'https:' && !url.username && !url.password && (!hosts || hosts.includes(url.hostname))) return url.href
   } catch { /* Ignore unusable links from Google. */ }
   return undefined
+}
+
+export function eventAppearance(event: GoogleEvent) {
+  const properties = event.extendedProperties?.private
+  return appearanceFrom(properties?.familyBoardIcon, properties?.familyBoardStyle)
+}
+
+export function eventAssignee(event: GoogleEvent) {
+  const assignee = event.extendedProperties?.private?.familyBoardAssignee
+  return todoId(assignee) ? assignee : undefined
 }
 
 export function describeEvent(event: GoogleEvent, defaultZone: string): GoogleEventDetails {
@@ -105,6 +118,8 @@ export function describeEvent(event: GoogleEvent, defaultZone: string): GoogleEv
       transparency: event.transparency ?? 'opaque',
       visibility: event.visibility ?? 'default',
       colorId: event.colorId ?? '',
+      appearance: eventAppearance(event),
+      assignee: eventAssignee(event),
     },
   }
 }
@@ -231,9 +246,20 @@ export function buildEventPatch(input: unknown, defaultZone: string, existing?: 
   if (value.transparency !== (before?.transparency ?? 'opaque')) patch.transparency = value.transparency
   if (value.visibility !== (before?.visibility ?? 'default')) patch.visibility = value.visibility
   if (value.colorId !== (before?.colorId ?? '')) patch.colorId = value.colorId || null
+  if (!validAppearance(value.appearance)) return { error: 'Choose an available icon and style.' }
+  if (value.assignee !== undefined && value.assignee !== '' && !todoId(value.assignee)) return { error: 'Choose a family member.' }
+  const properties: Record<string, string | null> = {}
+  if (value.appearance !== undefined) {
+    const { icon, style } = value.appearance
+    if (icon !== before?.appearance?.icon) properties.familyBoardIcon = icon ?? null
+    if (style !== before?.appearance?.style) properties.familyBoardStyle = style ?? null
+  }
+  if (value.assignee !== undefined && value.assignee !== (before?.assignee ?? '')) properties.familyBoardAssignee = value.assignee || null
+  if (Object.keys(properties).length) patch.extendedProperties = { private: properties }
   if (meeting === 'add' && !existing?.conferenceData && !existing?.hangoutLink) {
     patch.conferenceData = { createRequest: { requestId: randomUUID(), conferenceSolutionKey: { type: 'hangoutsMeet' } } }
   }
   if (meeting === 'remove' && (existing?.conferenceData || existing?.hangoutLink)) patch.conferenceData = null
-  return { patch, sendUpdates }
+  const boardDetailsOnly = patch.extendedProperties && Object.keys(patch).length === 1
+  return { patch, sendUpdates: boardDetailsOnly ? 'none' : sendUpdates }
 }

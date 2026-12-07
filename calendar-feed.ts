@@ -80,6 +80,9 @@ export function googleCalendar(feed: string | undefined): Plugin {
                 id: 'google-' + event.uid + '-' + start.getTime() + '-' + date,
                 title: String(title || 'Calendar event'), date,
                 time: instance.isFullDay || date !== startDay ? '' : start.toTimeString().slice(0, 5),
+                startsAt: !instance.isFullDay && date === startDay ? start.toISOString() : undefined,
+                endsAt: !instance.isFullDay && date === startDay ? instance.end.toISOString() : undefined,
+                location: typeof instance.event.location === 'string' ? instance.event.location : undefined,
                 person: 'Everyone', source: 'google',
               })
             }

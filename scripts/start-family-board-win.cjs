@@ -7,9 +7,9 @@ const { setTimeout: delay } = require('node:timers/promises')
 const origin = 'http://127.0.0.1:5173'
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 
-async function photoStatus() {
+async function readBoard(path, timeout = 15_000) {
   try {
-    const response = await fetch(origin + '/api/photos', { signal: AbortSignal.timeout(1500) })
+    const response = await fetch(origin + path, { signal: AbortSignal.timeout(timeout) })
     if (response.ok) return await response.json()
   } catch {
     // The server may still be starting.
@@ -34,19 +34,37 @@ function startDetached(file, args, options) {
 
 async function main() {
   const { loadEnv } = await import('vite')
-  const folder = loadEnv('development', process.cwd(), ['FAMILY_BOARD_PHOTOS_']).FAMILY_BOARD_PHOTOS_DIR?.trim()
-  if (!folder) throw new Error('The Google Drive photo folder is missing from the Family Board settings.')
-  try { await readdir(folder) }
-  catch { throw new Error('Open the Family Board photo folder in File Explorer and check that Google Drive is signed in.') }
+  const env = loadEnv('development', process.cwd(), ['FAMILY_BOARD_', 'GOOGLE_CALENDAR_'])
+  const usesDriveApi = Boolean(env.FAMILY_BOARD_DRIVE_FOLDER_ID?.trim())
+  if (!usesDriveApi && env.FAMILY_BOARD_PHOTOS_DIR?.trim()) {
+    try { await readdir(env.FAMILY_BOARD_PHOTOS_DIR.trim()) }
+    catch { throw new Error('Open the configured photo folder in File Explorer and check that it is available.') }
+  }
 
-  const connected = status => status?.source === 'configured' && ['ready', 'empty'].includes(status.status)
-  if (!connected(await photoStatus())) {
+  async function boardReady() {
+    const connection = await readBoard('/api/google-calendar/status', 1500)
+    if (!connection) return false
+
+    const today = new Date().toLocaleDateString('sv-SE')
+    const calendarRequired = connection.connected || Boolean(env.GOOGLE_CALENDAR_ICAL_URL?.trim())
+    const [photos, calendar] = await Promise.all([
+      readBoard('/api/photos'),
+      calendarRequired && readBoard('/api/calendar?from=' + today + '&through=' + today),
+    ])
+    const photoSourceMatches = usesDriveApi ? photos?.source === 'drive'
+      : ['local', 'configured'].includes(photos?.source)
+    const photoReady = photoSourceMatches && (['ready', 'empty'].includes(photos.status) ||
+      (usesDriveApi && !connection.driveConnected && photos.status === 'connect'))
+    return photoReady && (!calendarRequired || ['connected', 'partial'].includes(calendar?.status))
+  }
+
+  if (!(await boardReady())) {
     const handoff = process.env.FAMILY_BOARD_HANDOFF_FILE
     if (await portInUse()) {
       if (handoff) await writeFile(handoff, 'ready')
       const deadline = Date.now() + 15_000
       while (await portInUse()) {
-        if (connected(await photoStatus())) break
+        if (await boardReady()) break
         if (Date.now() >= deadline) throw new Error('A Family Board server already occupies port 5173. Close that server and try again.')
         await delay(350)
       }
@@ -62,14 +80,14 @@ async function main() {
         closeSync(log)
       }
     }
-    const deadline = Date.now() + 25_000
-    while (!connected(await photoStatus())) {
-      if (Date.now() >= deadline) throw new Error('Family Board did not connect to the photo folder. See the launcher log for server details.')
+    const deadline = Date.now() + 45_000
+    while (!(await boardReady())) {
+      if (Date.now() >= deadline) throw new Error('Family Board could not load Calendar and Photos. Check the network connection and try again.')
       await delay(300)
     }
   }
 
-  console.log('Family Board is running with access to Google Drive.')
+  console.log('Family Board is running at ' + origin)
   await startDetached(edge, ['--app=' + origin + '/', '--start-maximized'], { stdio: 'ignore' })
 }
 

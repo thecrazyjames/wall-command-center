@@ -1,5 +1,6 @@
 ﻿import { dateKey, eventColorOf, timeLabel } from './family'
 import type { Entry } from './family'
+import { AppearanceIcon } from './appearance-picker'
 
 type Props = {
   days: Date[]
@@ -11,8 +12,8 @@ type Props = {
 
 function EventTiles({ events, open }: { events: Entry[]; open: (event: Entry) => void }) {
   return <div className="schedule-events">{events.map(event => (
-    <button className={'event schedule-event ' + eventColorOf(event)} key={event.id} onClick={() => open(event)}>
-      <strong>{event.title}</strong>
+    <button className={'event schedule-event ' + eventColorOf(event)} data-appearance={event.appearance?.style} key={event.id} onClick={() => open(event)}>
+      <strong><AppearanceIcon appearance={event.appearance} />{event.title}</strong>
       <span className="event-time">
         {[event.time && timeLabel(event.time), event.source === 'google' ? 'Google Calendar' : event.person].filter(Boolean).join(' · ')}
       </span>

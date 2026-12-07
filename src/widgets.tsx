@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent, ReactNode } from 'react'
 
-export const defaultWidgets = ['calendar', 'weather', 'photos', 'finances']
+export const defaultWidgets = ['today', 'calendar', 'weather', 'photos', 'finances']
 export type WidgetDefinition = { id: string; title: string; action: string; open: () => void; content: ReactNode; className?: string }
 
-export function WidgetGrid({ widgets, order, onChange }: {
-  widgets: WidgetDefinition[]; order: string[]; onChange: (order: string[]) => void
+export function WidgetGrid({ widgets, order, onChange, quickAdd }: {
+  widgets: WidgetDefinition[]; order: string[]; onChange: (order: string[]) => void; quickAdd: () => void
 }) {
   const [editing, setEditing] = useState(false)
   const [picker, setPicker] = useState(false)
@@ -70,7 +70,8 @@ export function WidgetGrid({ widgets, order, onChange }: {
   return <div className="home-page">
     <div className="widget-heading home-header">
       <h1>Home</h1>
-      <div className="view-picker">
+      <div className="view-picker home-actions">
+        <button className="primary" type="button" onClick={quickAdd}>＋ Quick Add</button>
         <button className="quiet" onClick={() => { setEditing(!editing); setPicker(false) }}>{editing ? 'Done' : 'Edit Home'}</button>
         <button className="primary icon" aria-label="Customize Home widgets" aria-expanded={picker} onClick={() => { setPicker(!picker); setEditing(true) }}>＋</button>
       </div>

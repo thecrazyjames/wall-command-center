@@ -2,14 +2,15 @@ import { useEffect, useState } from 'react'
 
 export type BoardPhoto = { id: string; name: string; url: string }
 export type PhotoCollection = {
-  status: 'ready' | 'empty' | 'unavailable'
-  source: 'local' | 'configured'
+  status: 'ready' | 'empty' | 'unavailable' | 'connect'
+  source: 'local' | 'configured' | 'drive'
   photos: BoardPhoto[]
 }
 
 export function usePhotoCollection() {
   const [collection, setCollection] = useState<PhotoCollection>()
   const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -19,7 +20,11 @@ export function usePhotoCollection() {
         if (!response.ok) throw new Error('Photo collection unavailable')
         const next = await response.json() as PhotoCollection
         if (!controller.signal.aborted) {
-          setCollection(next)
+          setCollection(previous => previous?.status === next.status && previous.source === next.source &&
+            previous.photos.length === next.photos.length && previous.photos.every((photo, index) => {
+              const current = next.photos[index]
+              return photo.id === current.id && photo.name === current.name && photo.url === current.url
+            }) ? previous : next)
           setFailed(false)
         }
       } catch {
@@ -29,9 +34,9 @@ export function usePhotoCollection() {
     void refresh()
     const timer = setInterval(refresh, 30_000)
     return () => { controller.abort(); clearInterval(timer) }
-  }, [])
+  }, [attempt])
 
-  return { collection, failed }
+  return { collection, failed, retry() { setFailed(false); setAttempt(value => value + 1) } }
 }
 
 export type PhotoLibrary = ReturnType<typeof usePhotoCollection>
